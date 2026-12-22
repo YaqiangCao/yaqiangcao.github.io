@@ -1,0 +1,217 @@
+# Put this file at .github/workflows/update-visits.yml in YaqiangCao/yaqiangcao.github.io.
+# Reads the public country report. Only data/site-visits.json is written.
+name: Refresh site visits
+
+'on':
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-site-visits
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'YaqiangCao/yaqiangcao.github.io'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check SuperCounters and save verified country totals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JAVASCRIPT'
+          // Site parser copied verbatim. No downloaded code is executed.
+          // Parse the public country report, in the browser or with Node.js.
+          const VisitReports = (() => {
+            const site = '1642297';
+            const url = 'https://www.supercounters.com/countries/' + site;
+            function integer(raw) {
+              if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)$/.test(raw)) throw Error('Unrecognized count.');
+              const n = Number(raw.replaceAll(',', ''));
+              if (!Number.isSafeInteger(n) || n < 0) throw new Error('Invalid country total');
+              return n;
+            }
+            function parse(html) {
+              const withoutMarkup = html.replace(/<!--[\s\S]*?-->/g, ' ')
+                .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,' ')
+                .replace(/<img\b[^>]*>/gi, tag => {
+                  const flag = tag.match(/\bsrc\s*=\s*["']?(?:[^"'\s>]*[/\\])([a-z]{2})\.(?:gif|png|webp)\b/i);
+                  return flag ? ' @FLAG_' + flag[1].toUpperCase() + '@ ' : ' ';
+                })
+                .replace(/<\/(?:tr|p|div|li|h[1-6])\s*>|<br\s*\/?\s*>/gi, '\n')
+                .replace(/<[^>]+>/g,' ').replace(/&(?:nbsp|#160|#xa0);/gi,' ').replace(/&amp;/gi,'&');
+              const section = withoutMarkup.split(/\bTop Countries\b/i).at(-1).split(/\bAdvertisement\b/i)[0];
+              const rows = new Map();
+              function add(code, raw) {
+                const visits = integer(raw);
+                if(code==='UK') code='GB';
+                if (rows.has(code) && rows.get(code)!==visits) throw new Error('Conflicting country totals: '+code);
+                rows.set(code,visits);
+              }
+              const flat = section.replace(/\s+/g,' ').trim();
+              for (const match of flat.matchAll(/@FLAG_([A-Z]{2})@([^@]*)/g)) {
+                if (/^[^\d@]*[+−-]\s*\d/.test(match[2])) throw Error('Signed count.');
+                const value = match[2].trim().match(/^[^\d@]{0,140}?(\d{1,3}(?:,\d{3})+|\d+)(?=\s|$)/);
+                if (!value) throw new Error('Unreadable flag row: '+match[1]);
+                add(match[1],value[1]);
+              }
+              if (!rows.size) {
+                // Some saved pages remove flag images. Also accept a plain-text copy of the table.
+                const normalize = s=>s.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+                const names = new Map();
+                const intl = new Intl.DisplayNames(['en'],{type:'region',fallback:'none'});
+                for (const a of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') for (const b of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+                  const code=a+b, label=intl.of(code);
+                  if(label && new Intl.Locale('und-'+code).region===code) names.set(normalize(label),code);
+                }
+                for (const [n,c] of Object.entries({'united states of america':'US','usa':'US','uk':'GB','viet nam':'VN','russian federation':'RU','korea republic of':'KR','korea south':'KR','iran islamic republic of':'IR','taiwan province of china':'TW','czech republic':'CZ','turkey':'TR','hong kong':'HK','european union':'EU','congo the democratic republic of the':'CD'})) names.set(n,c);
+                let pending='';
+                for (const line of section.split(/\r?\n/)) {
+                  const row=line.replace(/\bImage\b/gi,' ').replace(/[|\t]+/g,' ').replace(/\s+/g,' ').trim();
+                  if (!row) continue;
+                  if (/[+−-]\s*\d/.test(row)) throw Error('Signed count.');
+                  const found=row.match(/^(.*?)\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\s+\d+(?:\.\d+)?\s*%)?$/);
+                  if (found) {
+                    const label=normalize(found[1]) || pending;
+                    if(names.has(label)) add(names.get(label),found[2]);
+                    else if(label && !/<[a-z]/i.test(html)) throw new Error('Unknown country label: '+label);
+                    pending='';
+                  } else {pending=normalize(row);}
+                }
+              }
+              if (!rows.size) throw new Error('No country totals found in the Countries report.');
+              return Array.from(rows,([code,visits])=>({code,visits})).sort((a,b)=>b.visits-a.visits || a.code.localeCompare(b.code));
+            }
+            function clean(part) {
+              if (typeof part?.fetchedAt!=='string' || !/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d))?$/.test(part.fetchedAt)) return null;
+              const time=Date.parse(part.fetchedAt);
+              if (!Number.isFinite(time) || time>Date.now()+300000 ||
+                  new Date(part.fetchedAt.slice(0,10)).toISOString().slice(0,10)!==part.fetchedAt.slice(0,10)) return null;
+              if (!Array.isArray(part.rows) || !part.rows.length || part.rows.length>300) return null;
+              const rows=[], seen=new Set();
+              let sum=0;
+              for (const row of part.rows) {
+                if (typeof row?.code!=='string'||!/^[A-Z]{2}$/.test(row.code)||seen.has(row.code)||
+                    !Number.isSafeInteger(row.visits)||row.visits<0) return null;
+                seen.add(row.code);
+                rows.push({code:row.code,visits:row.visits});
+                sum+=row.visits;
+              }
+              if (!Number.isSafeInteger(sum) || sum===0) return null;
+              rows.sort((a,b)=>b.visits-a.visits||a.code.localeCompare(b.code));
+              return {fetchedAt:part.fetchedAt,rows};
+            }
+            function covers(next,previous) {
+              const incoming=clean(next);
+              if (!incoming) return false;
+              if (!previous) return true;
+              const known=clean(previous);
+              if (!known) return false;
+              const totals=new Map(incoming.rows.map(r=>[r.code,r.visits]));
+              return known.rows.every(r=>totals.has(r.code)&&totals.get(r.code)>=r.visits);
+            }
+            async function fetchReport(timeout=15000) {
+              const controller=new AbortController();
+              const timer=setTimeout(()=>controller.abort(),timeout);
+              try {
+                const response=await fetch(url,{signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-store'});
+                if (!response.ok || response.status!==200) throw Error('Country report returned HTTP '+response.status);
+                const target=new URL(response.url);
+                if (target.protocol!=='https:' || target.hostname.replace(/^www\./,'')!=='supercounters.com' ||
+                    target.pathname.replace(/\/$/,'')!==new URL(url).pathname) throw Error('Unexpected report URL.');
+                const text=await response.text();
+                if (text.length>2000000 || !/\bTop Countries\b/i.test(text) ||
+                    !/(?:<\/table\s*>|\bAdvertisement\b|<\/html\s*>)/i.test(text.split(/\bTop Countries\b/i).at(-1))) throw Error('Incomplete country report.');
+                const report=clean({fetchedAt:new Date().toISOString(),rows:parse(text)});
+                if (!report) throw Error('Country totals did not validate.');
+                return report;
+              } finally { clearTimeout(timer); }
+            }
+            return {site,url,parse,clean,covers,fetchReport,valid:part=>Boolean(clean(part))};
+          })();
+
+          const repository = 'YaqiangCao/yaqiangcao.github.io';
+          const path = 'data/site-visits.json';
+          const branch = process.env.DEFAULT_BRANCH;
+          if (process.env.GITHUB_REPOSITORY?.toLowerCase() !== repository.toLowerCase() ||
+              !branch || !process.env.GH_TOKEN) {
+            throw Error('Expected the YaqiangCao site repository, default branch and GitHub token.');
+          }
+          const endpoint = 'https://api.github.com/repos/' + repository + '/contents/' + path;
+          function github(change) {
+            return fetch(endpoint + (change ? '' : '?ref=' + encodeURIComponent(branch)), {
+              method: change ? 'PUT' : 'GET',
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: 'Bearer ' + process.env.GH_TOKEN,
+                'Content-Type': 'application/json',
+                'User-Agent': 'yaqiangcao-site-visits'
+              },
+              body: change ? JSON.stringify(change) : undefined,
+              redirect: 'error',
+              signal: AbortSignal.timeout(20000)
+            });
+          }
+
+          // A first run must cover the complete December 14 snapshot embedded in the site.
+          const baseline = {
+            fetchedAt: '2026-12-14T00:00:00.000Z',
+            rows: Object.entries({
+              US: 5012, CN: 1562, JP: 1488, CA: 19, RU: 18, GB: 14, IR: 13, HK: 12,
+              IN: 10, BR: 8, DE: 8, RO: 8, FR: 7, BE: 6, EU: 6, SE: 6,
+              AU: 5, SG: 5, IE: 4, ZA: 4, CZ: 3, PL: 3, RS: 3, TH: 3,
+              TW: 3, HN: 2, KR: 2, NL: 2, PH: 2, SC: 2, TR: 2, AR: 1,
+              AT: 1, CH: 1, IT: 1, KZ: 1, LV: 1, MX: 1, SN: 1, UA: 1,
+              VE: 1, VG: 1, VN: 1
+            }).map(([code, visits]) => ({code, visits}))
+          };
+          const existing = await github();
+          let sha, previous = baseline;
+          if (existing.status !== 404) {
+            if (!existing.ok) throw Error('Cannot read existing totals. GitHub HTTP ' + existing.status);
+            const file = await existing.json();
+            if (file.type !== 'file' || file.encoding !== 'base64' || !file.content || !file.sha) {
+              throw Error('Expected data/site-visits.json and its current file SHA.');
+            }
+            let saved;
+            try {
+              saved = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'));
+            } catch {
+              throw Error('Existing data/site-visits.json is unreadable. No changes made.');
+            }
+            previous = saved?.version === 1 && saved.site === '1642297' && VisitReports.clean(saved.countries);
+            if (!previous) throw Error('Invalid existing totals or wrong counter. No changes made.');
+            sha = file.sha;
+          }
+
+          const next = VisitReports.clean(await VisitReports.fetchReport());
+          if (!next || !VisitReports.covers(next, previous) || !VisitReports.covers(next, baseline)) {
+            throw Error('Missing or declining SuperCounters country totals. No changes made.');
+          }
+          const fetchedAt = new Date().toISOString();
+          const savedDay = new Date(previous.fetchedAt).toISOString().slice(0, 10);
+          const today = fetchedAt.slice(0, 10);
+          if (savedDay > today) throw Error('Existing snapshot is dated in the future. No changes made.');
+          const old = new Map(previous.rows.map(r => [r.code, r.visits]));
+          const changed = old.size !== next.rows.length || next.rows.some(r => old.get(r.code) !== r.visits);
+          if (sha && !changed && savedDay === today) {
+            console.log('Country totals are unchanged and already confirmed today.');
+          } else {
+            const data = {version: 1, site: '1642297', countries: {fetchedAt, rows: next.rows}};
+            const result = await github({
+              branch, sha,
+              message: (changed || !sha ? 'Update' : 'Confirm') + ' site visits for ' + today,
+              content: Buffer.from(JSON.stringify(data) + '\n').toString('base64')
+            });
+            if (!result.ok) throw Error('Could not save country totals. GitHub HTTP ' + result.status +
+              '. Check branch permissions and rerun after any concurrent changes.');
+            console.log('Saved ' + next.rows.length + ' country totals in ' + path + ' on ' + branch + '.');
+          }
+          JAVASCRIPT
